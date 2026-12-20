@@ -1,0 +1,11 @@
+---
+layout: default
+---
+<section class="intro">
+  <h1>{{ site.title }}</h1>
+  <p>{{ site.description }}</p>
+</section>
+{% assign games = site.games | where_exp: "g", "g.draft != true" | sort: "order" %}
+<div class="grid">
+  {% for game in games %}{% include game-card.html game=game %}{% endfor %}
+</div>

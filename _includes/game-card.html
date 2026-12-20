@@ -1,0 +1,12 @@
+{% assign g = include.game %}
+<a class="card" href="{{ g.url | relative_url }}">
+  {% if g.thumbnail %}
+  <img src="{{ g.thumbnail | relative_url }}" alt="" loading="lazy">
+  {% else %}
+  <div class="thumb-fallback">{{ g.title | slice: 0 }}</div>
+  {% endif %}
+  <div class="card-body">
+    <h2>{{ g.title }}</h2>
+    <p>{{ g.description }}</p>
+  </div>
+</a>
