@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbit Catcher</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0e1c; overflow: hidden; font-family: system-ui, sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// A tiny example game. Every game in this site is just a folder with an index.html.
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, R, cx, cy;
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = canvas.clientWidth; H = canvas.clientHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cx = W / 2; cy = H / 2; R = Math.min(W, H) * 0.36;
+}
+addEventListener('resize', resize); resize();
+
+const COLORS = ['#fff36b', '#ff7bd5', '#6bffcf', '#7cc4ff'];
+const PADDLE = 0.55; // radians of arc
+let angle = Math.PI / 2, sparks = [], score = 0, lives = 3, best = +localStorage.getItem('orbit-best') || 0;
+let state = 'title', spawnT = 0, elapsed = 0;
+const keys = {};
+addEventListener('keydown', e => { keys[e.key] = true; if (state !== 'play' && (e.key === ' ' || e.key === 'Enter')) start(); });
+addEventListener('keyup', e => keys[e.key] = false);
+let dragging = false;
+canvas.addEventListener('pointerdown', e => { if (state !== 'play') start(); dragging = true; aim(e); });
+addEventListener('pointermove', e => dragging && aim(e));
+addEventListener('pointerup', () => dragging = false);
+function aim(e) { angle = Math.atan2(e.clientY - cy, e.clientX - cx); }
+
+function start() { state = 'play'; sparks = []; score = 0; lives = 3; elapsed = 0; spawnT = 0; }
+function angDiff(a, b) { return Math.atan2(Math.sin(a - b), Math.cos(a - b)); }
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (state === 'play') update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+function update(dt) {
+  elapsed += dt;
+  const turn = 3.2 * dt;
+  if (keys.ArrowLeft || keys.a) angle -= turn;
+  if (keys.ArrowRight || keys.d) angle += turn;
+  spawnT -= dt;
+  if (spawnT <= 0) {
+    spawnT = Math.max(0.35, 1.2 - elapsed * 0.02);
+    sparks.push({ a: Math.random() * Math.PI * 2, r: 0, v: R * (0.35 + Math.random() * 0.2 + elapsed * 0.006), c: COLORS[Math.random() * 4 | 0] });
+  }
+  for (const s of sparks) {
+    s.r += s.v * dt;
+    if (!s.done && s.r >= R - 6) {
+      s.done = true;
+      if (Math.abs(angDiff(s.a, angle)) < PADDLE / 2 + 0.05) score++;
+      else if (--lives <= 0) { state = 'over'; best = Math.max(best, score); localStorage.setItem('orbit-best', best); }
+    }
+  }
+  sparks = sparks.filter(s => !s.done);
+}
+function text(t, y, size, color = '#e8eaf6') {
+  ctx.fillStyle = color; ctx.font = `600 ${size}px system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.fillText(t, cx, y);
+}
+function draw() {
+  ctx.fillStyle = '#0b0e1c'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#2c3463'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke();
+  for (const s of sparks) {
+    ctx.fillStyle = s.c; ctx.beginPath();
+    ctx.arc(cx + Math.cos(s.a) * s.r, cy + Math.sin(s.a) * s.r, 6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = '#7c8cff'; ctx.beginPath(); ctx.arc(cx, cy, R * 0.12, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#ffb347'; ctx.lineWidth = 10; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(cx, cy, R, angle - PADDLE / 2, angle + PADDLE / 2); ctx.stroke();
+  ctx.textAlign = 'left'; ctx.fillStyle = '#e8eaf6'; ctx.font = '600 18px system-ui, sans-serif';
+  ctx.fillText(`Score ${score}   Lives ${'●'.repeat(Math.max(lives, 0))}   Best ${best}`, 16, 30);
+  if (state === 'title') { text('Orbit Catcher', cy - 20, 36); text('Press Space or tap to start', cy + 20, 18, '#9aa0c3'); }
+  if (state === 'over') { text('Game over', cy - 20, 36); text(`Score ${score}. Press Space or tap to retry`, cy + 20, 18, '#9aa0c3'); }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

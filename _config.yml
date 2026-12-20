@@ -1,0 +1,35 @@
+title: Games
+description: A collection of single page browser games.
+
+# This repo is a project site, so it is served at https://labface.github.io/games.github.io/
+# If you rename the repo to labface.github.io (or add a custom domain), set baseurl to "".
+url: "https://labface.github.io"
+baseurl: "/games.github.io"
+
+# Each game has a small listing file in _games/ (title, description, thumbnail).
+# The game itself lives as static files in games/<slug>/ and is copied as-is.
+collections:
+  games:
+    output: true
+    permalink: /play/:name/
+
+defaults:
+  - scope:
+      type: games
+    values:
+      layout: game
+
+# Built SPA bundles sometimes contain files starting with "_" or "."; keep them.
+include:
+  - _redirects
+  - .well-known
+
+exclude:
+  - README.md
+  - Gemfile
+  - Gemfile.lock
+  - vendor
+  - LICENSE
+
+plugins:
+  - jekyll-seo-tag
