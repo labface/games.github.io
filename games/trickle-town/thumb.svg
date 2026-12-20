@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">
+  <rect width="320" height="180" fill="#14110d"/>
+  <g fill="none" stroke="#c9a24a" stroke-width="2">
+    <rect x="8" y="8" width="304" height="164"/>
+    <path d="M8 40 L40 8 M312 40 L280 8 M8 140 L40 172 M312 140 L280 172"/>
+  </g>
+  <g fill="#c9a24a">
+    <polygon points="160,30 196,52 196,112 124,112 124,52"/>
+    <rect x="148" y="78" width="24" height="34" fill="#14110d"/>
+    <rect x="70" y="84" width="34" height="28" fill="#8a6d2e"/>
+    <rect x="216" y="76" width="34" height="36" fill="#8a6d2e"/>
+  </g>
+  <rect x="40" y="112" width="240" height="4" fill="#c9a24a"/>
+  <text x="160" y="150" font-family="Georgia, serif" font-size="24" fill="#e8d7a8" text-anchor="middle" letter-spacing="4">TRICKLE TOWN</text>
+</svg>
