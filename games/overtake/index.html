@@ -4102,8 +4102,8 @@ function rkTrackScreen(G,on){const c=ME,A=cars.filter(k=>k.alive),lv=Math.max(0,
 // (eliminations, announcements, boost grants, the end). A guest never decides an elimination: explode, jmpSink, breachKill,
 // cellHit and ram wait for the host's word there (NETG). Remote cars are moved on between messages (netKin) and eased
 // onto each new report (ex, ey) instead of jumping.
-// The link (docs/multiplayer.md): a relay server at NET_RELAY (or ?relay= in the page's address) over a WebSocket, which
-// passes each JSON message to everyone else in the room; or window.OT_NET = {connect(room, onMessage) -> {send, close}}.
+// The link: a relay server at NET_RELAY (or ?relay= in the page's address) over a WebSocket, which passes each JSON
+// message on within the room (to the host, or from the host to everyone), with peer-to-peer links set up through it (netP2P); or window.OT_NET = {connect(room, onMessage) -> {send, close}}.
 // With neither, the game links browser windows on this computer (BroadcastChannel), for testing.
 const NET_RELAY='';   // the relay's address, e.g. 'wss://relay.example.com/overtake', once there is one
 const NET={on:0,msgAt:-99,live:0,role:null,id:Math.random().toString(36).slice(2,10),room:'',link:null,players:[],ev:0,seq:0,ack:{},
@@ -4133,12 +4133,49 @@ function netMerge(d,v){if(!d||!v||typeof d!=='object'||typeof v!=='object'||NETC
  for(const k in v)d[k]=netMerge(d[k],v[k]);return d}
 // ---- the link
 const netRelay=()=>new URLSearchParams(location.search).get('relay')||NET_RELAY;
+const NET_ICE=[{urls:'stun:stun.cloudflare.com:3478'},{urls:'stun:stun.l.google.com:19302'}];   // free STUN: finds each player's public address
 function netLink(room,on){if(window.OT_NET)return OT_NET.connect(room,on);
- const R=netRelay();if(R){const ws=new WebSocket(R+(R.includes('?')?'&':'?')+'room='+room+'&id='+NET.id),q=[];
-  const L={send:m=>{const t=JSON.stringify(m);if(ws.readyState===1)ws.send(t);else if(ws.readyState===0)q.push(t)},close:()=>ws.close()};
-  ws.onopen=()=>{for(const t of q)ws.send(t);q.length=0};ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(x){return}on(m)};
-  ws.onclose=()=>{if(NET.link===L&&NET.on)netLeave('CONNECTION LOST')};return L}
+ const R=netRelay();if(R)return netP2P(R,room,on);
  const ch=new BroadcastChannel('overtake-'+room);ch.onmessage=e=>on(e.data);return{send:m=>ch.postMessage(m),close:()=>ch.close()}}
+// The relay link, peer to peer where it can be (docs: relay/README.md). Everyone joins the room on the relay. The host
+// offers each guest that says hello a WebRTC connection ('sig' messages through the relay), and once its data channels
+// open the two talk directly: 'r' reliable and ordered for everything, 'u' unordered and never resent for a guest's 'st'
+// reports (each carries the whole car, so a lost one is replaced by the next). A guest whose channels never open, on a
+// network that blocks direct links, goes on through the relay. The game above this sees no difference.
+// ?p2p=0 in the page's address sends everything through the relay.
+function netP2P(R,room,on){
+ const P2P=new URLSearchParams(location.search).get('p2p')!=='0'&&!!window.RTCPeerConnection,host=NET.role==='host';
+ const ws=new WebSocket(R+(R.includes('?')?'&':'?')+'room='+room+'&id='+NET.id),q=[],peers={};let dead=0,chain=Promise.resolve();
+ const wsSend=m=>{const t=JSON.stringify(m);if(ws.readyState===1)ws.send(t);else if(ws.readyState===0)q.push(t)};
+ const up=p=>p&&p.r&&p.r.readyState==='open',anyUp=()=>Object.values(peers).some(up);
+ const lost=()=>{if(!dead&&ws.readyState>1&&!anyUp()&&NET.link===L&&NET.on)netLeave('CONNECTION LOST')};
+ const peer=id=>peers[id]||(peers[id]=(p=>{const pc=p.pc;
+  pc.onicecandidate=e=>{if(e.candidate)wsSend({t:'sig',from:NET.id,to:id,c:e.candidate})};
+  pc.onconnectionstatechange=()=>{if(pc.connectionState==='failed'||pc.connectionState==='closed')drop(id)};
+  pc.ondatachannel=e=>chan(p,e.channel);return p})({id,pc:new RTCPeerConnection({iceServers:NET_ICE})}));
+ const chan=(p,c)=>{p[c.label]=c;c.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(x){return}on(m)};c.onclose=()=>{if(p[c.label]===c)drop(p.id)}};
+ const drop=id=>{const p=peers[id];if(!p)return;delete peers[id];try{p.pc.close()}catch(e){}lost()};
+ const call=async id=>{const p=peer(id);chan(p,p.pc.createDataChannel('r'));chan(p,p.pc.createDataChannel('u',{ordered:false,maxRetransmits:0}));
+  await p.pc.setLocalDescription();wsSend({t:'sig',from:NET.id,to:id,d:p.pc.localDescription})};
+ const sig=async m=>{try{
+  if(m.d){if(m.d.type==='offer'&&host)return;const p=peer(m.from);await p.pc.setRemoteDescription(m.d);
+   if(m.d.type==='offer'){await p.pc.setLocalDescription();wsSend({t:'sig',from:NET.id,to:m.from,d:p.pc.localDescription})}}
+  else if(m.c&&peers[m.from])await peers[m.from].pc.addIceCandidate(m.c)}catch(e){}};
+ const ka=setInterval(()=>{if(ws.readyState===1)wsSend({t:'ka',from:NET.id})},240000);   // the relay drops a connection after 10 quiet minutes
+ const direct=(p,m,t)=>{try{(m.t==='st'&&p.u&&p.u.readyState==='open'?p.u:p.r).send(t);return 1}catch(e){return 0}};
+ const L={send:m=>{const t=JSON.stringify(m);
+   if(!host){const p=Object.values(peers).find(up);if(p&&direct(p,m,t))return;return wsSend(m)}
+   if(m.to){const p=peers[m.to];if(up(p)&&direct(p,m,t))return;return wsSend(m)}
+   const gs=NET.players.filter(x=>x.id!==NET.id);if(!gs.some(x=>up(peers[x.id])))return wsSend(m);   // no direct links yet: one message through the relay
+   for(const x of gs){const p=peers[x.id];if(!(up(p)&&direct(p,m,t)))wsSend({...m,to:x.id})}},
+  close:()=>{dead=1;clearInterval(ka);try{ws.close()}catch(e){}for(const id in peers)drop(id)}};
+ ws.onopen=()=>{for(const t of q)ws.send(t);q.length=0};
+ ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(x){return}
+  if(m.t==='sig'){if(P2P&&m.to===NET.id)chain=chain.then(()=>sig(m));return}
+  if(P2P&&host&&m.t==='hello'&&!peers[m.from])call(m.from).catch(()=>{});   // a guest knocks: offer it a direct line
+  on(m);if(host&&m.t==='bye')drop(m.from)};
+ ws.onclose=()=>{if(!dead)lost()};   // with direct links up, a race goes on without the relay
+ return L}
 function netSend(m){m.from=NET.id;if(NET.link)try{NET.link.send(m)}catch(e){}}
 function netOpen(role,room){netClose();NET.on=1;NET.role=role;NET.room=room;NET.players=[];NET.seen={};NET.hostSeen=performance.now();NET.msg='';
  NET.hostId=null;NET.link=netLink(room,netRecv);NET.hello=0}
