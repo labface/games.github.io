@@ -30,6 +30,7 @@ exclude:
   - Gemfile.lock
   - vendor
   - LICENSE
+  - overtake-relay   # the OverTake relay server's source, not part of the site
 
 plugins:
   - jekyll-seo-tag

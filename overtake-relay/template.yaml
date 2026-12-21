@@ -1,0 +1,262 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: OverTake relay - a WebSocket relay for OverTake's online mode (peer-to-peer set-up and fallback)
+
+Parameters:
+  AllowedOrigins:
+    Type: String
+    Default: https://labface.github.io
+    Description: Comma-separated page origins allowed to connect (a trailing * matches a prefix, e.g. http://localhost:*)
+  AlertEmail:
+    Type: String
+    Description: Where budget and kill-switch alerts go
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 10
+  HourlyMessageAlarm:
+    Type: Number
+    Default: 200000
+    Description: API Gateway messages in one hour that trip the kill switch (200,000 is about $0.20)
+  RateLimit:
+    Type: Number
+    Default: 300
+    Description: Messages a second across the whole relay
+  BurstLimit:
+    Type: Number
+    Default: 500
+  ReservedConcurrency:
+    Type: Number
+    Default: 0
+    Description: Lambda reserved concurrency (0 leaves it unset; new accounts often allow only 10 in all)
+
+Conditions:
+  SetConcurrency: !Not [!Equals [!Ref ReservedConcurrency, 0]]
+
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: overtake-relay
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: '$request.body.action'   # the game never sends 'action', so every message goes to $default
+
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: prod
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref RateLimit
+        ThrottlingBurstLimit: !Ref BurstLimit
+      RouteSettings:
+        $connect: { ThrottlingRateLimit: 5, ThrottlingBurstLimit: 10 }
+
+  RelayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: relay
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:UpdateItem, dynamodb:Query]
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: execute-api:ManageConnections
+                Resource: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/prod/*
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt RelayLogs.Arn
+
+  RelayLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/overtake-relay, RetentionInDays: 3 }
+
+  RelayFn:
+    Type: AWS::Lambda::Function
+    DependsOn: RelayLogs
+    Properties:
+      FunctionName: overtake-relay
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      MemorySize: 128
+      Timeout: 5
+      Handler: src/handler.relay
+      Role: !GetAtt RelayRole.Arn
+      ReservedConcurrentExecutions: !If [SetConcurrency, !Ref ReservedConcurrency, !Ref AWS::NoValue]
+      Environment:
+        Variables: { TABLE: !Ref Table, ORIGINS: !Ref AllowedOrigins }
+      Code:
+        ZipFile: "exports.relay = async () => ({ statusCode: 503 });"   # replaced by deploy.sh
+
+  RelayPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RelayFn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*
+
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RelayFn.Arn}/invocations
+
+  ConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref Api, RouteKey: $connect, Target: !Sub 'integrations/${Integration}' }
+  DisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref Api, RouteKey: $disconnect, Target: !Sub 'integrations/${Integration}' }
+  DefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref Api, RouteKey: $default, Target: !Sub 'integrations/${Integration}' }
+
+  # ---- the kill switch: too many messages in an hour -> SNS -> KillFn closes the relay
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription: [{ Protocol: email, Endpoint: !Ref AlertEmail }]
+
+  AlertsPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref Alerts]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [cloudwatch.amazonaws.com, budgets.amazonaws.com] }
+            Action: sns:Publish
+            Resource: !Ref Alerts
+
+  KillRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: kill
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:Scan]
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: apigateway:PATCH
+                Resource: !Sub arn:aws:apigateway:${AWS::Region}::/apis/${Api}/stages/prod
+              - Effect: Allow
+                Action: execute-api:ManageConnections
+                Resource: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/prod/*
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt KillLogs.Arn
+
+  KillLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/overtake-relay-kill, RetentionInDays: 14 }
+
+  KillFn:
+    Type: AWS::Lambda::Function
+    DependsOn: KillLogs
+    Properties:
+      FunctionName: overtake-relay-kill
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      MemorySize: 128
+      Timeout: 60
+      Handler: src/handler.kill
+      Role: !GetAtt KillRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref Table
+          API_ID: !Ref Api
+          STAGE: prod
+          WS_ENDPOINT: !Sub https://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod
+      Code:
+        ZipFile: "exports.kill = async () => ({});"   # replaced by deploy.sh
+
+  KillPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref KillFn
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref Alerts
+
+  KillSubscription:
+    Type: AWS::SNS::Subscription
+    Properties: { TopicArn: !Ref Alerts, Protocol: lambda, Endpoint: !GetAtt KillFn.Arn }
+
+  MessageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: OverTake relay message flood - the kill switch closes the relay
+      Namespace: AWS/ApiGateway
+      MetricName: MessageCount
+      Dimensions: [{ Name: ApiId, Value: !Ref Api }, { Name: Stage, Value: prod }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref HourlyMessageAlarm
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+
+  ConnectAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: OverTake relay connection flood - the kill switch closes the relay
+      Namespace: AWS/ApiGateway
+      MetricName: ConnectCount
+      Dimensions: [{ Name: ApiId, Value: !Ref Api }, { Name: Stage, Value: prod }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 5000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: overtake-relay-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyBudgetUsd, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100 }
+          Subscribers: [{ SubscriptionType: SNS, Address: !Ref Alerts }]
+
+Outputs:
+  RelayUrl:
+    Description: Put this in OverTake.html as NET_RELAY (or test with ?relay=...)
+    Value: !Sub wss://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod
